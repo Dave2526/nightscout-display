@@ -13,6 +13,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiMulti.h>
+#include <WiFiUdp.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <WebServer.h>
@@ -37,11 +38,15 @@
 #define OTA_PASS ""
 #endif
 
+#ifndef DEFAULT_SYSLOG_HOST
+#define DEFAULT_SYSLOG_HOST ""
+#endif
+
 #ifndef GIT_COMMIT
 #define GIT_COMMIT "?"
 #endif
 
-static const char *VERSION = "2.6";
+static const char *VERSION = "2.7";
 static const int PIN_POWER = 15;  // schaltet Display (und Akku-Betrieb) ein
 static const int PIN_BTN_L = 0;
 static const int PIN_BTN_R = 14;
@@ -68,6 +73,7 @@ struct Settings {
   String url, token;
   String hostname, ntp, tz;
   String mqttHost, mqttUser, mqttPass, prefix;
+  String syslogHost;
   uint16_t mqttPort;
   uint8_t bright, nightBright, nightFrom, nightTo, rot;
   bool nightOn;
@@ -90,6 +96,7 @@ void loadPrefs() {
   cfg.mqttUser = prefs.getString("muser", "");
   cfg.mqttPass = prefs.getString("mpass", "");
   cfg.prefix = prefs.getString("prefix", DEFAULT_PREFIX);
+  cfg.syslogHost = prefs.getString("syslog", DEFAULT_SYSLOG_HOST);
   cfg.bright = prefs.getUChar("bright", 255);
   cfg.nightOn = prefs.getBool("night", false);
   cfg.nightBright = prefs.getUChar("nbright", 10);
@@ -122,6 +129,7 @@ void savePrefs() {
   prefs.putString("muser", cfg.mqttUser);
   prefs.putString("mpass", cfg.mqttPass);
   prefs.putString("prefix", cfg.prefix);
+  prefs.putString("syslog", cfg.syslogHost);
   prefs.putUChar("bright", cfg.bright);
   prefs.putBool("night", cfg.nightOn);
   prefs.putUChar("nbright", cfg.nightBright);
@@ -203,6 +211,36 @@ void applyBright() {
     appliedBright = b;
     lcd.setBrightness(b);
     stateDirty = true;
+  }
+}
+
+// ---------- Syslog (UDP 514, RFC 5424 ohne Uhrzeit, die setzt der Empfänger) ----------
+
+enum { LOG_WARNING = 4, LOG_INFO = 6 };
+
+// Nur wenn der Server im selben Netz liegt: in fremden WLANs geht nichts hinaus. Keine Messwerte loggen.
+void slog(int level, const String &msg) {
+  Serial.println(msg);
+  IPAddress ip;
+  if (!WiFi.isConnected() || !ip.fromString(cfg.syslogHost)) return;
+  uint32_t mask = WiFi.subnetMask();
+  if (((uint32_t)ip & mask) != ((uint32_t)WiFi.localIP() & mask)) return;
+  WiFiUDP udp;
+  if (!udp.beginPacket(ip, 514)) return;
+  udp.print("<" + String(8 + level) + ">1 - " + cfg.hostname + " esp - - - " + msg);
+  udp.endPacket();
+}
+
+const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "eingesteckt";
+    case ESP_RST_SW: return "Neustart per Software";
+    case ESP_RST_PANIC: return "Absturz";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "Watchdog";
+    case ESP_RST_BROWNOUT: return "Unterspannung";
+    default: return "unbekannt";
   }
 }
 
@@ -461,7 +499,7 @@ void fetchStatus() {
   statusOk = true;
 }
 
-void fetchData() {
+void fetchValues() {
   lastError = "";
   lastErrorDetail = "";
   if (!statusOk || millis() - lastStatus > STATUS_MS) {
@@ -500,12 +538,25 @@ void fetchData() {
   stateDirty = true;
 }
 
+// Abruf, nur Änderungen melden (Fehler neu oder wieder in Ordnung)
+void fetchData() {
+  static String logged;
+  fetchValues();
+  if (lastError == logged) return;
+  if (lastError.length())
+    slog(LOG_WARNING, "Nightscout: " + lastError + (lastErrorDetail.length() ? " (" + lastErrorDetail + ")" : String("")));
+  else
+    slog(LOG_INFO, "Nightscout wieder erreichbar");
+  logged = lastError;
+}
+
 // ---------- MQTT (nur Steuerung/Status) ----------
 
 String topicStatus, topicSet;
 uint32_t mqttRetryAt = 0, mqttBackoff = 5000;
 bool fetchNow = false;
 bool netTestNow = false;
+bool mqttUp = false;
 void pub(const char *name, const String &val);
 
 // Fehlersuche: TCP-Aufbau zu einigen Zielen, Ergebnis nach <präfix>/nettest (per <präfix>/set/nettest)
@@ -522,6 +573,7 @@ void netTest() {
     r += String(t.name) + (ok ? "=ok " : "=err" + String(e) + " ") + String(millis() - t0) + "ms; ";
   }
   pub("nettest", r);
+  slog(LOG_INFO, "Netztest: " + r);
 }
 
 void pub(const char *name, const String &val) {
@@ -566,6 +618,7 @@ void onMqttMessage(const espMqttClientTypes::MessageProperties &props, const cha
   String up = val;
   up.toUpperCase();
 
+  if (cmd != "refresh") slog(LOG_INFO, "MQTT-Befehl " + cmd + " " + val.substring(0, 20));
   if (cmd == "brightness") {
     brightOverride = up == "DEFAULT" ? -1 : constrain(val.toInt(), 0, 255);
     powerOn = true;
@@ -599,10 +652,14 @@ void mqttSetup() {
     mqtt.subscribe((topicSet + "#").c_str(), 0);
     mqttBackoff = 5000;
     stateDirty = true;
+    mqttUp = true;
+    slog(LOG_INFO, "MQTT verbunden");
   });
   mqtt.onMessage(onMqttMessage);
   mqtt.onDisconnect([](espMqttClientTypes::DisconnectReason r) {
     mqttInfo = String("Fehler ") + (int)r + " (" + cfg.mqttHost + ")";
+    if (mqttUp) slog(LOG_WARNING, "MQTT getrennt: " + mqttInfo);  // nicht bei jedem neuen Versuch
+    mqttUp = false;
   });
 }
 
@@ -705,6 +762,8 @@ void handleRoot() {
   h += field("Topic-Präfix", "prefix", cfg.prefix, "text", "z.B. /raum1/display oder /raum2/display");
   h += F("</fieldset><fieldset><legend>System</legend>");
   h += field("Hostname", "host", cfg.hostname);
+  h += field("Syslog-Server (IP-Adresse)", "syslog", cfg.syslogHost, "text",
+             "UDP 514, nur im selben Netz, leer = aus");
   h += field("NTP-Server", "ntp", cfg.ntp, "text", "zusätzlich immer pool.ntp.org");
   h += field("Zeitzone (POSIX)", "tz", cfg.tz, "text", "Deutschland: CET-1CEST,M3.5.0,M10.5.0/3");
   h += F("</fieldset><button>Speichern und neu starten</button></form></html>");
@@ -741,6 +800,9 @@ void handleSave() {
   while (p.endsWith("/")) p.remove(p.length() - 1);
   if (p.length()) cfg.prefix = p;
   if (arg("host").length()) cfg.hostname = arg("host");
+  IPAddress sip;
+  String sl = arg("syslog");
+  if (sl.isEmpty() || sip.fromString(sl)) cfg.syslogHost = sl;  // ungültige Adresse: alte behalten
   if (arg("ntp").length()) cfg.ntp = arg("ntp");
   if (arg("tz").length()) cfg.tz = arg("tz");
   for (int i = 0; i < WIFI_N; i++) {
@@ -904,7 +966,7 @@ void setup() {
 
   ArduinoOTA.setHostname(cfg.hostname.c_str());
   if (strlen(OTA_PASS)) ArduinoOTA.setPassword(OTA_PASS);
-  ArduinoOTA.onStart([]() { message("Update ...", "nicht ausschalten"); });
+  ArduinoOTA.onStart([]() { slog(LOG_INFO, "Firmware-Update startet"); message("Update ...", "nicht ausschalten"); });
   ArduinoOTA.begin();
 
   web.on("/", HTTP_GET, handleRoot);
@@ -926,6 +988,8 @@ void setup() {
   });
   web.begin();
 
+  slog(LOG_INFO, String("Start: Version ") + VERSION + " " + GIT_COMMIT + ", Grund: " + resetReason() + ", WLAN " +
+                     WiFi.SSID() + " " + WiFi.RSSI() + " dBm, IP " + WiFi.localIP().toString());
   mqttSetup();
 
   message("Nightscout", "Hole Daten ...");
@@ -936,14 +1000,26 @@ void setup() {
 }
 
 void loop() {
-  static uint32_t wifiLostAt = 0;
+  static uint32_t wifiLostAt = 0, wifiGoneSince = 0, lastAlive = 0;
   if (WiFi.isConnected()) {
     wifiLostAt = 0;
+    if (wifiGoneSince) {
+      slog(LOG_WARNING, "WLAN war " + String((millis() - wifiGoneSince) / 1000) + " s weg, jetzt " + WiFi.SSID() + " " +
+                            WiFi.RSSI() + " dBm");
+      wifiGoneSince = 0;
+    }
   } else if (!wifiLostAt) {
     wifiLostAt = millis();
+    if (!wifiGoneSince) wifiGoneSince = wifiLostAt;
   } else if (millis() - wifiLostAt > 30000) {
     wifiMulti.run(10000);  // bekannte WLANs durchprobieren
     wifiLostAt = millis();
+  }
+
+  if (millis() - lastAlive >= 60 * 60 * 1000) {  // stündliches Lebenszeichen
+    lastAlive = millis();
+    slog(LOG_INFO, "Laufzeit " + String(millis() / 3600000) + " h, WLAN " + WiFi.RSSI() + " dBm, frei " +
+                       ESP.getFreeHeap() / 1024 + " kB");
   }
 
   ArduinoOTA.handle();

@@ -4,6 +4,7 @@
 #define DEFAULT_NS_URL "https://nightscout.example.org"
 #define DEFAULT_MQTT_HOST ""  // leer = MQTT aus
 #define DEFAULT_PREFIX "/display"
+#define DEFAULT_SYSLOG_HOST ""  // IP eines Syslog-Servers im selben Netz (UDP 514), leer = aus
 // Ziele für den Netztest (<präfix>/set/nettest): Name, IP, Port
 #define NETTEST_TARGETS \
   {"nightscout:443", IPAddress(192, 0, 2, 1), 443}, \
