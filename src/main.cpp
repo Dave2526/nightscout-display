@@ -46,7 +46,7 @@
 #define GIT_COMMIT "?"
 #endif
 
-static const char *VERSION = "2.7";
+static const char *VERSION = "2.8";
 static const int PIN_POWER = 15;  // schaltet Display (und Akku-Betrieb) ein
 static const int PIN_BTN_L = 0;
 static const int PIN_BTN_R = 14;
@@ -65,6 +65,7 @@ LGFX_Sprite spr(&lcd);
 Preferences prefs;
 WebServer web(80);
 WiFiMulti wifiMulti;
+uint32_t portalSecs = 0;  // so lange war beim Start kein bekanntes WLAN da
 espMqttClient mqtt(espMqttClientTypes::UseInternalTask::NO);
 
 // ---------- Einstellungen (gespeichert = Standardwerte nach dem Einstecken) ----------
@@ -852,6 +853,35 @@ void rememberWifi(const String &ssid, const String &pw) {
   savePrefs();
 }
 
+// Beim Verbinden blockieren die WLAN-Funktionen, deshalb überwacht eine eigene Task die rechte Taste.
+// 5 s halten: Neustart mit Merker, setup() löscht dann nur die WLANs (URL und Token bleiben).
+const uint32_t WIPE_MAGIC = 0x57495045;
+RTC_NOINIT_ATTR uint32_t wipeWifi;
+volatile bool watchBtn = false;
+
+void wipeButtonTask(void *) {
+  uint32_t downAt = 0;
+  while (watchBtn) {
+    if (digitalRead(PIN_BTN_R) == HIGH) downAt = 0;
+    else if (!downAt) downAt = millis();
+    else if (millis() - downAt >= 5000) {
+      wipeWifi = WIPE_MAGIC;
+      ESP.restart();
+    }
+    delay(30);
+  }
+  vTaskDelete(nullptr);
+}
+
+// Alle gespeicherten WLANs einmal suchen und das stärkste nehmen.
+bool tryKnown() {
+  if (wifiMulti.run(10000) == WL_CONNECTED) return true;
+  // WiFiMulti gibt sofort auf, wenn noch der Fehler vom letzten Versuch ansteht, obwohl die Anmeldung läuft
+  for (uint32_t t = millis(); millis() - t < 5000; delay(50))
+    if (WiFi.isConnected()) return true;
+  return false;
+}
+
 bool connectKnown() {
   bool any = false;
   for (int i = 0; i < WIFI_N; i++)
@@ -861,34 +891,75 @@ bool connectKnown() {
     }
   if (!any) return false;
   for (int tries = 0; tries < 3; tries++)
-    if (wifiMulti.run(10000) == WL_CONNECTED) return true;
+    if (tryKnown()) return true;
   return false;
 }
 
+// Access Point zur Einrichtung. Sind WLANs gespeichert (Router startet noch, Passwort geändert, anderer Ort),
+// sucht das Display sie zwischendurch immer wieder, solange niemand mit dem Access Point verbunden ist.
 void portal() {
-  message("Einrichtung", "WLAN \"NS-Display\" verbinden,", "dann 192.168.4.1 aufrufen");
-  WiFiManager wm;
-  WiFiManagerParameter pUrl("nsurl", "Nightscout-URL", cfg.url.c_str(), 120);
-  WiFiManagerParameter pTok("nstoken", "Zugriffstoken (Rolle readable)", cfg.token.c_str(), 100);
-  wm.addParameter(&pUrl);
-  wm.addParameter(&pTok);
-  wm.setTitle("Nightscout-Display");
-  wm.setHostname(cfg.hostname.c_str());
-  wm.setConfigPortalTimeout(300);
-  wm.setConnectTimeout(20);
-  bool ok = wm.startConfigPortal(AP_NAME);
+  const uint32_t RETRY_MS = 40000, IDLE_MS = 300000, CLIENT_MS = 600000, RESTART_MS = 1800000;
+  const uint32_t began = millis();
+  bool known = false;
+  for (int i = 0; i < WIFI_N; i++) known |= cfg.ssid[i].length() > 0;
+  const bool retry = known && !WiFi.isConnected();
 
-  String u = pUrl.getValue(), t = pTok.getValue();
-  u.trim();
-  t.trim();
-  while (u.endsWith("/")) u.remove(u.length() - 1);
-  if (u.length() && (u != cfg.url || t != cfg.token)) {
-    cfg.url = u;
-    cfg.token = t;
-    savePrefs();
+  while (true) {
+    message(retry ? "Kein WLAN gefunden" : "Einrichtung", "WLAN \"NS-Display\" verbinden,", "dann 192.168.4.1 aufrufen");
+    WiFiManager wm;
+    WiFiManagerParameter pUrl("nsurl", "Nightscout-URL", cfg.url.c_str(), 120);
+    WiFiManagerParameter pTok("nstoken", "Zugriffstoken (Rolle readable)", cfg.token.c_str(), 100);
+    wm.addParameter(&pUrl);
+    wm.addParameter(&pTok);
+    wm.setTitle("Nightscout-Display");
+    wm.setHostname(cfg.hostname.c_str());
+    wm.setConnectTimeout(20);
+    wm.setConfigPortalBlocking(false);
+    wm.setBreakAfterConfig(true);  // auch bei falschem Passwort zurück, dann öffnet die Schleife neu
+    wm.startConfigPortal(AP_NAME);
+
+    bool ok = false, timedOut = false;
+    uint32_t idleSince = millis(), joinedAt = 0;
+    while (wm.getConfigPortalActive()) {
+      ok = wm.process();
+      if (ok) break;
+      uint32_t ms = millis();
+      if (WiFi.softAPgetStationNum() > 0) {
+        if (!joinedAt) joinedAt = ms;
+        idleSince = ms;
+        timedOut = ms - joinedAt > CLIENT_MS;  // ein vergessenes Handy darf nicht ewig blockieren
+      } else {
+        joinedAt = 0;
+        timedOut = ms - idleSince > (retry ? RETRY_MS : IDLE_MS);
+      }
+      if (timedOut) wm.stopConfigPortal();
+      delay(2);
+    }
+
+    String u = pUrl.getValue(), t = pTok.getValue();
+    u.trim();
+    t.trim();
+    while (u.endsWith("/")) u.remove(u.length() - 1);
+    if (u.length() && (u != cfg.url || t != cfg.token)) {
+      cfg.url = u;
+      cfg.token = t;
+      savePrefs();
+    }
+    if (ok) {
+      rememberWifi(WiFi.SSID(), WiFi.psk());
+      wifiMulti.addAP(cfg.ssid[0].c_str(), cfg.pass[0].c_str());
+      return;
+    }
+    if (WiFi.isConnected() && cfg.token.length()) return;  // es fehlte nur der Token
+    if (retry) {
+      message("Nightscout", "Suche WLAN ...", "rechte Taste 5 s: WLAN loeschen");
+      if (tryKnown()) {
+        portalSecs = (millis() - began) / 1000;
+        return;
+      }
+    }
+    if ((!retry && timedOut) || millis() - began > RESTART_MS) ESP.restart();
   }
-  if (!ok) ESP.restart();  // Zeit abgelaufen: neu versuchen (vielleicht ist ein bekanntes WLAN zurück)
-  rememberWifi(WiFi.SSID(), WiFi.psk());
 }
 
 void resetAll() {
@@ -954,12 +1025,28 @@ void setup() {
   spr.setPsram(true);
   spr.setColorDepth(16);
   spr.createSprite(320, 170);
-  message("Nightscout", "Verbinde WLAN ...");
+  bool wipe = esp_reset_reason() == ESP_RST_SW && wipeWifi == WIPE_MAGIC;
+  wipeWifi = 0;
+  if (wipe) {
+    for (int i = 0; i < WIFI_N; i++) cfg.ssid[i] = cfg.pass[i] = "";
+    savePrefs();
+    message("WLAN-Daten geloescht", "Taste loslassen");
+    while (digitalRead(PIN_BTN_R) == LOW) delay(20);
+  } else {
+    message("Nightscout", "Verbinde WLAN ...", "rechte Taste 5 s: WLAN loeschen");
+  }
 
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(cfg.hostname.c_str());
+  watchBtn = true;
+  xTaskCreate(wipeButtonTask, "wipeBtn", 3072, nullptr, 1, nullptr);
   if (!connectKnown()) portal();
   if (cfg.token.isEmpty()) portal();
+  watchBtn = false;
+  if (digitalRead(PIN_BTN_R) == LOW) {  // noch gehalten: zählt nicht als "5 s = alles zurücksetzen"
+    btnR.downAt = millis();
+    btnR.longDone = true;
+  }
   WiFi.setAutoReconnect(true);
 
   configTzTime(cfg.tz.c_str(), cfg.ntp.c_str(), "pool.ntp.org");
@@ -988,8 +1075,10 @@ void setup() {
   });
   web.begin();
 
+  if (portalSecs) delay(2000);  // direkt nach dem Access Point gehen die ersten Pakete verloren
   slog(LOG_INFO, String("Start: Version ") + VERSION + " " + GIT_COMMIT + ", Grund: " + resetReason() + ", WLAN " +
-                     WiFi.SSID() + " " + WiFi.RSSI() + " dBm, IP " + WiFi.localIP().toString());
+                     WiFi.SSID() + " " + WiFi.RSSI() + " dBm, IP " + WiFi.localIP().toString() +
+                     (portalSecs ? ", WLAN erst nach " + String(portalSecs) + " s im Einrichtungsmodus gefunden" : String("")));
   mqttSetup();
 
   message("Nightscout", "Hole Daten ...");

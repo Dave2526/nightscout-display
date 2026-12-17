@@ -41,6 +41,8 @@ All values can also be changed later in the web interface.
 - If the display finds none of its Wi-Fi networks, it opens the access point `NS-Display`
   (192.168.4.1). Enter Wi-Fi, Nightscout URL and token there. The new network is added at the
   top; with all 3 slots used, the oldest one is dropped.
+  If networks are stored, it keeps looking for them about once a minute (e.g. router still booting after
+  a power cut) and reconnects by itself, as long as nobody is connected to the access point.
 - Web interface `http://<hostname>/`: Wi-Fi networks, thresholds (defaults from Nightscout, button
   "load from Nightscout"), colors per range and the stored **defaults** (brightness, night mode,
   history, MQTT, hostname, NTP, time zone). Saving restarts the display.
@@ -82,6 +84,7 @@ send them retained**, retained commands are ignored.
 - left short: brightness (steps, or switch on) · long: rotate screen
 - right short: status page (IP, Wi-Fi, MQTT, Nightscout, uptime; returns after 30 s) · hold 5 s:
   reset Wi-Fi/token
+- hold right for 5 s while it is connecting or the access point is open: delete only the Wi-Fi networks
 
 ## Disclaimer
 

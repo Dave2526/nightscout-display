@@ -39,7 +39,8 @@ sich später auch in der Weboberfläche ändern.
   `readable` anlegen und dessen Zugangs-Token nehmen.
 - Findet das Display keines seiner WLANs, öffnet es den Access Point `NS-Display` (192.168.4.1). Dort
   WLAN, Nightscout-URL und Token eintragen. Das neue WLAN kommt vorne dazu, sind alle 3 belegt, fällt
-  das älteste raus.
+  das älteste raus. Sind WLANs gespeichert, sucht es sie daneben etwa jede Minute weiter (z.B. Router startet
+  noch nach einem Stromausfall) und verbindet sich von selbst, solange niemand am Access Point hängt.
 - Weboberfläche `http://<hostname>/`: WLANs, Grenzwerte (Standard aus Nightscout, Knopf „Aus
   Nightscout laden“), Farben je Bereich und die gespeicherten **Standardwerte** (Helligkeit,
   Nachtmodus, Verlauf, MQTT, Hostname, NTP, Zeitzone). Speichern startet das Display neu.
@@ -79,6 +80,7 @@ Befehle werden ignoriert.
 - links kurz: Helligkeit (Stufen bzw. einschalten) · lang: Bild drehen
 - rechts kurz: Statusseite (IP, WLAN, MQTT, Nightscout, Laufzeit; nach 30 s zurück) · 5 s halten:
   WLAN/Token zurücksetzen
+- rechts 5 s halten, während es verbindet oder der Access Point offen ist: nur die WLANs löschen
 
 ## Hinweis
 
